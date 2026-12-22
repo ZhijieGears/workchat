@@ -180,10 +180,11 @@ fn a_card_is_sent_changed_seen_and_taken_back() {
     let fine = r#"{"errcode":0}"#;
     let mut agreed = card();
     agreed.state.as_mut().unwrap().text = "Agreed".to_owned();
-    let (sent, ()) = done(
+    let (sent, none) = done(
         dingtalk.change("T1", &out.ids, &agreed).unwrap(),
         &[fine, fine],
     );
+    assert_eq!(none, []);
     assert_eq!(field(&sent[1], "status_value"), "Agreed");
     let (_, seen) = done(
         dingtalk.seen("T1", &out.ids[..1]).unwrap(),
@@ -191,7 +192,11 @@ fn a_card_is_sent_changed_seen_and_taken_back() {
             r#"{"errcode":0,"send_result":{"read_user_id_list":["p0"],"unread_user_id_list":["p1"],"forbidden_user_id_list":["p2"]}}"#,
         ],
     );
-    let how: Vec<_> = seen.iter().map(|s| (s.person.as_str(), s.how)).collect();
+    let how: Vec<_> = seen
+        .people
+        .iter()
+        .map(|s| (s.person.as_str(), s.how))
+        .collect();
     assert_eq!(
         how,
         [
@@ -200,7 +205,8 @@ fn a_card_is_sent_changed_seen_and_taken_back() {
             ("p2", How::Missed(Why::Often))
         ]
     );
-    let (sent, ()) = done(dingtalk.take_back("T1", &out.ids[1..]).unwrap(), &[fine]);
+    let (sent, none) = done(dingtalk.take_back("T1", &out.ids[1..]).unwrap(), &[fine]);
+    assert_eq!(none, []);
     assert_eq!(field(&sent[0], "msg_task_id"), "2");
 }
 
@@ -336,4 +342,40 @@ fn events_are_read() {
     let other = json!({"EventType": "label_conf_add"});
     let what = &read(&other)[0].what;
     assert_eq!(*what, What::Other("label_conf_add".to_owned()));
+}
+
+#[test]
+fn a_company_that_is_read_in_part_is_not_a_company() {
+    let company = || dingtalk().company("T1", 100).unwrap();
+    let none = r#"{"errcode":0,"result":[]}"#;
+    let page = |cursor: usize, more: bool| {
+        format!(
+            r#"{{"errcode":0,"result":{{"has_more":{more},"next_cursor":{cursor},"list":[]}}}}"#
+        )
+    };
+    let odd = r#"{"errcode":0,"result":{"has_more":true,"list":[]}}"#;
+    for answers in [
+        &[r#"{"errcode":0}"#][..],
+        &[none, r#"{"errcode":0}"#],
+        &[none, odd],
+    ] {
+        let (_, out) = play(company(), answers);
+        assert!(matches!(out, Answer::Unknown(_)), "{answers:?}");
+    }
+    let (_, out) = play(company(), &[none, &page(5, true), &page(5, true)]);
+    assert!(matches!(out, Answer::Unknown(said) if said.code == "endless"));
+    let (_, out) = done(company(), &[none, &page(5, true), &page(0, false)]);
+    assert!(out.people.is_empty());
+    // Closed while it was read: once when its own departments are asked for, once its people.
+    let sales = r#"{"errcode":0,"result":[{"dept_id":10,"name":"Sales","parent_id":1}]}"#;
+    let gone = r#"{"errcode":60003,"errmsg":"department not found"}"#;
+    let (_, out) = done(company(), &[sales, gone, &page(0, false), gone]);
+    assert_eq!(out.departments.len(), 1);
+}
+
+#[test]
+fn an_event_about_nobody_is_another() {
+    let nobody = json!({"EventType": "user_leave_org", "UserId": [""]});
+    let what = &read(&nobody)[0].what;
+    assert_eq!(*what, What::Other("user_leave_org".to_owned()));
 }

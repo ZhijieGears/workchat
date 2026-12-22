@@ -30,8 +30,8 @@ pub use error::Error;
 pub use feishu::{Feishu, FeishuKeys, Ids};
 pub use kinds::{
     Answer, Back, Call, Card, Colour, Company, Contact, Content, Department, Event, File, How,
-    Login, Message, Office, Person, Place, Pushed, Said, Seen, Sent, Standing, State, Talk, Token,
-    What, Why,
+    Login, Message, Missed, Office, Person, Place, Pushed, Reading, Said, Seen, Sent, Standing,
+    State, Talk, Token, What, Why,
 };
 #[cfg(feature = "wecom")]
 pub use wecom::{WeCom, WeComKeys};

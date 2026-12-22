@@ -6,7 +6,7 @@ use workchat::{
     What, Why,
 };
 
-use crate::common::{call, card, done, file, message, play};
+use crate::common::{answer, call, card, done, file, message, play};
 
 fn keys() -> FeishuKeys {
     FeishuKeys {
@@ -152,13 +152,16 @@ fn a_card_is_sent_changed_seen_and_taken_back() {
     assert_eq!(drawn["header"]["text_tag_list"][0]["color"], "orange");
     assert_eq!(drawn["config"]["update_multi"], true);
     assert_eq!(out.ids, ["om_1", "om_3"]);
-    assert_eq!(out.missed, [("ou_2".to_owned(), Why::NotFound)]);
+    let missed = &out.missed[0];
+    assert_eq!((missed.id.as_str(), missed.why), ("ou_2", Why::NotFound));
+    assert_eq!(missed.said.code, "230013");
 
     let fine = r#"{"code":0,"data":{}}"#;
-    let (sent, ()) = done(
+    let (sent, none) = done(
         feishu.change("T1", &out.ids, &card()).unwrap(),
         &[fine, fine],
     );
+    assert_eq!(none, []);
     assert_eq!(sent[1].how, "PATCH");
     assert!(sent[1].uri.ends_with("/im/v1/messages/om_3"));
     let (sent, seen) = done(
@@ -170,12 +173,13 @@ fn a_card_is_sent_changed_seen_and_taken_back() {
         ],
     );
     assert!(sent[1].uri.contains("om_1/read_users") && sent[1].uri.ends_with("page_token=p2"));
-    let people: Vec<_> = seen.iter().map(|s| s.person.as_str()).collect();
+    let people: Vec<_> = seen.people.iter().map(|s| s.person.as_str()).collect();
     assert_eq!(people, ["ou_1", "ou_3"]);
-    let (sent, ()) = done(
+    let (sent, none) = done(
         feishu.take_back("T1", &out.ids).unwrap(),
         &[r#"{"code":230011,"msg":"The message is recalled."}"#, fine],
     );
+    assert_eq!(none, []);
     assert_eq!(sent[0].how, "DELETE");
     let bad = feishu.take_back("T1", &["om_1?x=../a".to_owned()]);
     assert_eq!(bad.unwrap_err(), Error::BadField("ids"));
@@ -183,6 +187,19 @@ fn a_card_is_sent_changed_seen_and_taken_back() {
 
 #[test]
 fn text_calls_nobody_and_files_go_first() {
+    for call in [
+        "<at user_id=\"all\">",
+        "<AT user_id=\"all\">",
+        "< at user_id=\"all\">",
+    ] {
+        let one = message(&["ou_1"], Content::Text(format!("a < b {call}x</at>")));
+        let talk = feishu().send("T1", &one).unwrap();
+        let body = String::from_utf8_lossy(talk.request().body()).to_lowercase();
+        assert!(
+            body.contains("a < b <\u{200b}") && !body.contains("<at"),
+            "{body}"
+        );
+    }
     let feishu = feishu();
     let text = Content::Text("<at user_id=\"all\"></at> hi".to_owned());
     let talk = feishu.send("T1", &message(&["ou_1"], text)).unwrap();
@@ -323,7 +340,21 @@ fn events_are_read() {
         what("im.message.receive_v1", &wrote),
         What::Wrote {
             person: ada(),
-            text: "hi".to_owned()
+            text: "hi".to_owned(),
+            kind: "text".to_owned(),
+            group: false
+        }
+    );
+    // Words with a picture between them.
+    let post = r#"{"title":"Order 17","content":[[{"tag":"text","text":"Please "},{"tag":"at","user_name":"Bob"}],[{"tag":"img","image_key":"i"}],[{"tag":"a","text":"look","href":"https://a"}]]}"#;
+    let wrote = json!({"sender": {"sender_id": {"open_id": "ou_1"}}, "message": {"chat_type": "group", "message_type": "post", "content": post}});
+    assert_eq!(
+        what("im.message.receive_v1", &wrote),
+        What::Wrote {
+            person: ada(),
+            text: "Order 17\nPlease Bob\n\nlook".to_owned(),
+            kind: "post".to_owned(),
+            group: true
         }
     );
 
@@ -351,4 +382,109 @@ fn events_are_read() {
     assert!(out.events.is_empty());
     let strange = json!({"type": "url_verification", "token": "x", "challenge": "c1"});
     assert_eq!(bare(&strange).unwrap_err(), Error::BadSignature);
+}
+
+#[test]
+fn another_text_is_another_message() {
+    let feishu = feishu();
+    let mark = |number: &str, what: Content| {
+        let mut one = message(&["ou_1"], what);
+        one.number = number.to_owned();
+        let mut talk = feishu.send("T1", &one).unwrap();
+        if matches!(one.what, Content::File(_)) {
+            // Each time it is uploaded it gets another name.
+            let there = format!(r#"{{"code":0,"data":{{"file_key":"{}"}}}}"#, uuid_like());
+            assert!(matches!(talk.hear(&answer(200, &there)), Answer::More));
+        }
+        let body: Value = serde_json::from_slice(talk.request().body()).unwrap();
+        body["uuid"].as_str().unwrap().to_owned()
+    };
+    let text = |words: &str| Content::Text(words.to_owned());
+    let first = mark("O-17", text("Order 17 waits"));
+    assert_eq!(first, mark("O-17", text("Order 17 waits")));
+    assert_ne!(first, mark("O-17", text("Order 17 was refused")));
+    assert_ne!(first, mark("O-18", text("Order 17 waits")));
+    let one = mark("O-17", Content::File(file("a.pdf")));
+    assert_eq!(one, mark("O-17", Content::File(file("a.pdf"))));
+    assert_ne!(one, mark("O-17", Content::File(file("b.pdf"))));
+}
+
+/// Something else each time.
+fn uuid_like() -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    format!("file_{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+#[test]
+fn nobody_is_lost_when_pages_are_odd() {
+    let company = || feishu().company("T1", 100).unwrap();
+    let ada = r#"{"open_id":"ou_1","name":"Ada"}"#;
+    let last = format!(r#"{{"code":0,"data":{{"has_more":false,"items":[{ada}]}}}}"#);
+    // A page may bring nobody, and the next one somebody.
+    let empty = r#"{"code":0,"data":{"has_more":true,"page_token":"p2","items":[]}}"#;
+    let none = r#"{"code":0,"data":{"has_more":false}}"#;
+    let (_, out) = done(company(), &[empty, none, empty, &last]);
+    assert_eq!(out.people.len(), 1);
+    // No data, or more without saying where: nobody knows who is missing.
+    for odd in [
+        r#"{"code":0,"data":null}"#,
+        r#"{"code":0,"data":{}}"#,
+        r#"{"code":0,"data":{"has_more":true,"items":[]}}"#,
+    ] {
+        let (_, out) = play(company(), &[none, odd]);
+        assert!(matches!(out, Answer::Unknown(_)), "{odd}");
+    }
+    // The same page for ever.
+    let mut talk = company();
+    assert!(matches!(talk.hear(&answer(200, empty)), Answer::More));
+    let again = talk.hear(&answer(200, empty));
+    assert!(matches!(again, Answer::Unknown(said) if said.code == "endless"));
+    // Another one each time, and nobody on any.
+    let mut talk = company();
+    let mut asked = 0;
+    let said = loop {
+        asked += 1;
+        assert!(asked < 20_000);
+        let body = format!(
+            r#"{{"code":0,"data":{{"has_more":true,"page_token":"p{asked}","items":[]}}}}"#
+        );
+        match talk.hear(&answer(200, &body)) {
+            Answer::More => {}
+            Answer::Unknown(said) => break said,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(said.code, "endless");
+}
+
+#[test]
+fn one_that_fails_does_not_stop_the_others() {
+    let feishu = feishu();
+    let ids = ["om_1", "om_2", "om_3"].map(str::to_owned);
+    let fine = r#"{"code":0,"data":{}}"#;
+    let old = r#"{"code":230009,"msg":"This operation cannot be performed due to the time limit"}"#;
+    let (sent, missed) = done(feishu.take_back("T1", &ids).unwrap(), &[fine, old, fine]);
+    assert_eq!((sent.len(), missed.len()), (3, 1));
+    assert_eq!((missed[0].id.as_str(), missed[0].why), ("om_2", Why::Wrong));
+    assert!(missed[0].said.text.contains("time limit"));
+    let read = r#"{"code":0,"data":{"has_more":false,"items":[{"user_id":"ou_1"}]}}"#;
+    let (_, seen) = done(feishu.seen("T1", &ids).unwrap(), &[read, old, read]);
+    assert_eq!((seen.people.len(), seen.missed.len()), (2, 1));
+    // The token has ended: that is so for all.
+    let token = r#"{"code":99991663,"msg":"token invalid"}"#;
+    let (_, out) = play(feishu.take_back("T1", &ids).unwrap(), &[fine, token]);
+    assert!(matches!(out, Answer::Refused(Why::Token, _)));
+
+    let text = Content::Text("a".to_owned());
+    let to = message(&["ou_1", "ou_2", "ou_3", "ou_4"], text);
+    let send = || feishu.send("T1", &to).unwrap();
+    let good = r#"{"code":0,"data":{"message_id":"om_1"}}"#;
+    let wrong = r#"{"code":230001,"msg":"invalid receive_id"}"#;
+    let (_, out) = done(send(), &[wrong, good, wrong, good]);
+    let missed: Vec<_> = out.missed.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!((out.ids.len(), missed), (2, vec!["ou_1", "ou_3"]));
+    // Wrong for everybody: it is the message.
+    let (_, out) = play(send(), &[wrong, wrong, wrong]);
+    assert!(matches!(out, Answer::Refused(Why::Wrong, said) if said.code == "230001"));
 }

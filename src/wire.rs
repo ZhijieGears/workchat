@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use crate::error::Error;
 use crate::kinds::{
-    Back, Call, Card, Company, Content, Department, File, Message, Person, Said, Sent, Talk, Turn,
-    Why,
+    Back, Call, Card, Company, Contact, Content, Department, File, Message, Missed, Person, Said,
+    Sent, Step, Talk, Turn, Why,
 };
 
 /// What we call ourselves.
@@ -41,12 +41,29 @@ impl Fault {
 
     /// The answer has the right form, but not what was asked for.
     pub(crate) fn unclear() -> Self {
+        Self::no("unclear", "the answer lacks what was asked for")
+    }
+
+    /// One of our own that says nothing about what was done.
+    fn no(code: &str, text: &str) -> Self {
         Self {
             why: None,
             said: Said {
-                code: "unclear".to_owned(),
-                text: "the answer lacks what was asked for".to_owned(),
+                code: code.to_owned(),
+                text: text.to_owned(),
             },
+        }
+    }
+
+    pub(crate) fn is(&self, why: Why) -> bool {
+        self.why == Some(why)
+    }
+
+    fn missed(&self, id: String) -> Missed {
+        Missed {
+            id,
+            why: self.why.unwrap_or(Why::Unsure),
+            said: self.said.clone(),
         }
     }
 }
@@ -56,18 +73,27 @@ pub(crate) type Heard<T> = Result<T, Fault>;
 /// What an office says, read as JSON. What is not JSON says nothing about what was done.
 pub(crate) fn json(answer: &Response<Vec<u8>>) -> Heard<Value> {
     let status = answer.status().as_u16();
-    let said = Said {
-        code: status.to_string(),
-        text: "no JSON in the answer".to_owned(),
-    };
-    match serde_json::from_slice::<Value>(answer.body()) {
-        Ok(value) if value.is_object() && status < 500 => Ok(value),
-        _ if status == 429 => Err(Fault {
-            why: Some(Why::Often),
-            said,
-        }),
-        _ => Err(Fault { why: None, said }),
+    let value = serde_json::from_slice::<Value>(answer.body()).ok();
+    let value = value.filter(Value::is_object);
+    if status < 500
+        && let Some(value) = value
+    {
+        return Ok(value);
     }
+    // An office in trouble may still say what it is.
+    let first = |names: &[&str]| names.iter().find_map(|n| some(value.as_ref()?, n));
+    let said = Said {
+        code: first(&["errcode", "code"]).unwrap_or_else(|| status.to_string()),
+        text: first(&["errmsg", "msg", "message"])
+            .unwrap_or_else(|| "no JSON in the answer".to_owned()),
+    };
+    let why = match status {
+        429 => Some(Why::Often),
+        // Too large: it will not be smaller the next time.
+        413 | 414 | 431 => Some(Why::Wrong),
+        _ => None,
+    };
+    Err(Fault { why, said })
 }
 
 /// The next request, or an end if it cannot be made of what the office said.
@@ -98,15 +124,34 @@ pub(crate) fn ask<T>(
     })
 }
 
-/// The same question about each of `ids`.
-pub(crate) fn each<T: Default + Send + 'static>(
+/// What comes of a question about one of several: nothing more, or another request about it.
+pub(crate) type Next = Option<Request<Vec<u8>>>;
+
+/// What the same question about several gives.
+pub(crate) trait Several: Default + Send + 'static {
+    fn miss(&mut self, one: Missed);
+}
+
+impl Several for Vec<Missed> {
+    fn miss(&mut self, one: Missed) {
+        self.push(one);
+    }
+}
+
+impl Several for crate::kinds::Reading {
+    fn miss(&mut self, one: Missed) {
+        self.missed.push(one);
+    }
+}
+
+/// The same question about each of `ids`. What is refused for one of them only is kept, and it
+/// goes on with the others.
+pub(crate) fn each<T: Several>(
     ids: &[String],
     make: impl Fn(&str) -> Result<Request<Vec<u8>>, Error> + Send + 'static,
-    mut read: impl FnMut(&mut T, &str, &Response<Vec<u8>>) -> Heard<Option<Request<Vec<u8>>>>
-    + Send
-    + 'static,
+    mut read: impl FnMut(&mut T, &str, &Response<Vec<u8>>) -> Heard<Next> + Send + 'static,
 ) -> Result<Talk<T>, Error> {
-    let mut left: VecDeque<String> = ids.iter().cloned().collect();
+    let mut left: VecDeque<String> = once(ids).into();
     let mut now = left.pop_front().ok_or(Error::BadField("ids"))?;
     if ids.iter().any(|id| !is_id(id)) {
         return Err(Error::BadField("ids"));
@@ -115,15 +160,19 @@ pub(crate) fn each<T: Default + Send + 'static>(
     let mut out = T::default();
     Ok(Talk::new(first, move |answer| {
         match read(&mut out, &now, answer) {
-            Ok(Some(request)) => Turn::More(request),
-            Ok(None) => match left.pop_front() {
-                Some(next) => {
-                    now = next;
-                    more(make(&now))
-                }
-                None => Turn::Done(std::mem::take(&mut out)),
-            },
-            Err(fault) => fault.turn(),
+            Ok(Some(request)) => return Turn::More(request),
+            Ok(None) => {}
+            Err(fault) if fault.is(Why::NotFound) || fault.is(Why::Wrong) => {
+                out.miss(fault.missed(now.clone()));
+            }
+            Err(fault) => return fault.turn(),
+        }
+        match left.pop_front() {
+            Some(next) => {
+                now = next;
+                more(make(&now))
+            }
+            None => Turn::Done(std::mem::take(&mut out)),
         }
     }))
 }
@@ -141,70 +190,168 @@ pub(crate) struct Post {
     pub make: Box<dyn Fn(&str, &[String]) -> Result<Request<Vec<u8>>, Error> + Send>,
     /// What came of it: the id, and who does not get it.
     #[expect(clippy::type_complexity, reason = "it stands only here")]
-    pub read: fn(&Response<Vec<u8>>, &[String]) -> Heard<(String, Vec<(String, Why)>)>,
+    pub read: fn(&Response<Vec<u8>>, &[String]) -> Heard<(String, Vec<Missed>)>,
+}
+
+/// A message on its way.
+struct Posting {
+    post: Post,
+    /// Whether the file is not there yet.
+    waits: bool,
+    /// What the file is called there.
+    there: String,
+    /// Who the request is for, and who comes after them.
+    now: Vec<String>,
+    left: VecDeque<Vec<String>>,
+    out: Sent,
+    /// How often it was wrong while nobody had it, and what was said.
+    wrong: usize,
+    said: Said,
 }
 
 /// Sends a message to people in as many requests as it takes.
-pub(crate) fn post(to: &[String], post: Post) -> Result<Talk<Sent>, Error> {
-    let Post {
-        at_once,
-        upload,
-        file,
-        make,
-        read,
-    } = post;
-    let mut groups: VecDeque<Vec<String>> = to.chunks(at_once).map(<[String]>::to_vec).collect();
-    let mut now = groups.pop_front().ok_or(Error::BadField("to"))?;
-    let mut waits = upload.is_some();
+pub(crate) fn post(to: &[String], mut post: Post) -> Result<Talk<Sent>, Error> {
+    let mut left: VecDeque<Vec<String>> = to.chunks(post.at_once).map(<[String]>::to_vec).collect();
+    let now = left.pop_front().ok_or(Error::BadField("to"))?;
+    let upload = post.upload.take();
+    let waits = upload.is_some();
     let first = match upload {
         Some(request) => request,
-        None => make("", &now)?,
+        None => (post.make)("", &now)?,
     };
-    let mut there = String::new();
-    let mut out = Sent::default();
-    Ok(Talk::new(first, move |answer| {
-        if waits {
-            return match file(answer) {
+    let posting = Posting {
+        post,
+        waits,
+        there: String::new(),
+        now,
+        left,
+        out: Sent::default(),
+        wrong: 0,
+        said: Said::default(),
+    };
+    Ok(Talk::with(first, posting))
+}
+
+impl Posting {
+    /// Everybody who was not reached yet, for this reason.
+    fn rest(&mut self, fault: &Fault) {
+        let now = std::mem::take(&mut self.now);
+        let all = now.into_iter().chain(self.left.drain(..).flatten());
+        self.out.missed.extend(all.map(|p| fault.missed(p)));
+    }
+}
+
+impl Step<Sent> for Posting {
+    fn hear(&mut self, answer: &Response<Vec<u8>>) -> Turn<Sent> {
+        if self.waits {
+            return match (self.post.file)(answer) {
                 Ok(name) => {
-                    waits = false;
-                    there = name;
-                    more(make(&there, &now))
+                    self.waits = false;
+                    self.there = name;
+                    more((self.post.make)(&self.there, &self.now))
                 }
                 Err(fault) => fault.turn(),
             };
         }
-        match read(answer, &now) {
+        match (self.post.read)(answer, &self.now) {
             Ok((id, missed)) => {
                 if !id.is_empty() {
-                    out.ids.push(id);
+                    self.out.ids.push(id);
                 }
-                out.missed.extend(missed);
+                self.out.missed.extend(missed);
             }
-            // Nobody of these can be reached; the others may be.
-            Err(Fault {
-                why: Some(Why::NotFound),
-                ..
-            }) => {
-                let missed = std::mem::take(&mut now);
-                out.missed
-                    .extend(missed.into_iter().map(|p| (p, Why::NotFound)));
+            // It cannot be given to these; to the others it may be.
+            Err(fault) if fault.is(Why::NotFound) || fault.is(Why::Wrong) => {
+                let these = std::mem::take(&mut self.now);
+                let these = these.into_iter().map(|p| fault.missed(p));
+                self.out.missed.extend(these);
+                if fault.is(Why::Wrong) && self.out.ids.is_empty() {
+                    self.wrong += 1;
+                    self.said = fault.said;
+                }
             }
             // Some have it already: that must not be lost, so say who does not.
-            Err(Fault { why: Some(why), .. }) if why != Why::Often && !out.ids.is_empty() => {
-                let left = std::iter::once(std::mem::take(&mut now)).chain(groups.drain(..));
-                out.missed.extend(left.flatten().map(|p| (p, why)));
-                return Turn::Done(std::mem::take(&mut out));
+            Err(fault)
+                if fault.why.is_some() && !fault.is(Why::Often) && !self.out.ids.is_empty() =>
+            {
+                self.rest(&fault);
+                return Turn::Done(std::mem::take(&mut self.out));
             }
             Err(fault) => return fault.turn(),
         }
-        match groups.pop_front() {
-            Some(next) => {
-                now = next;
-                more(make(&there, &now))
-            }
-            None => Turn::Done(std::mem::take(&mut out)),
+        // Wrong for everybody: it is the message.
+        let nobody = self.out.ids.is_empty() && self.wrong > 0;
+        if nobody && (self.wrong == 3 || self.left.is_empty()) {
+            return Turn::Refused(Why::Wrong, std::mem::take(&mut self.said));
         }
-    }))
+        match self.left.pop_front() {
+            Some(next) => {
+                self.now = next;
+                more((self.post.make)(&self.there, &self.now))
+            }
+            None => Turn::Done(std::mem::take(&mut self.out)),
+        }
+    }
+
+    fn give_up(&mut self) -> Option<Sent> {
+        let fault = |why| Fault {
+            why: Some(why),
+            said: Said::default(),
+        };
+        if !self.waits {
+            let now = std::mem::take(&mut self.now).into_iter();
+            let unsure = now.map(|p| fault(Why::Unsure).missed(p));
+            self.out.missed.extend(unsure);
+        }
+        self.rest(&fault(Why::Untried));
+        Some(std::mem::take(&mut self.out))
+    }
+}
+
+/// A list that comes in pages.
+pub(crate) struct Page<'a> {
+    pub items: &'a [Value],
+    /// What to ask for the next one with, if there is one.
+    pub next: Option<String>,
+}
+
+/// Reads one page of a list. The list may be missing if it is empty, but only if the office says that it is the last one: otherwise people would seem to have left.
+pub(crate) fn page<'a>(
+    value: &'a Value,
+    under: &str,
+    [items, next]: [&str; 2],
+    asked: &str,
+) -> Heard<Page<'a>> {
+    let inside = find(value, under).ok_or_else(Fault::unclear)?;
+    let there = find(inside, items).is_some_and(Value::is_array);
+    let more = flag(inside, "has_more");
+    if !there && (more || inside.get("has_more").is_none()) {
+        return Err(Fault::unclear());
+    }
+    let next = if more {
+        Some(some(inside, next).ok_or_else(Fault::unclear)?)
+    } else {
+        None
+    };
+    // The same page again and again: that would never end.
+    if next.as_deref().is_some_and(|n| n == asked) {
+        return Err(endless());
+    }
+    Ok(Page {
+        items: list(inside, items),
+        next,
+    })
+}
+
+/// A list the office gives no end to.
+pub(crate) fn endless() -> Fault {
+    Fault::no("endless", "the list does not come to an end")
+}
+
+/// The items of a list that has to be there.
+pub(crate) fn must<'a>(value: &'a Value, path: &str) -> Heard<&'a [Value]> {
+    let list = find(value, path).and_then(Value::as_array);
+    list.map(Vec::as_slice).ok_or_else(Fault::unclear)
 }
 
 /// Everybody and every department, each once however often they are named.
@@ -213,7 +360,12 @@ pub(crate) struct Book {
     departments: BTreeMap<String, Department>,
     people: BTreeMap<String, Person>,
     most: usize,
+    /// Pages that brought nothing new.
+    empty: usize,
 }
+
+/// How many pages that bring nothing new are borne.
+const EMPTY: usize = 10_000;
 
 impl Book {
     pub(crate) fn new(most: usize) -> Self {
@@ -248,7 +400,49 @@ impl Book {
         }
     }
 
+    /// How many are in there.
+    pub(crate) fn count(&self) -> usize {
+        self.departments.len() + self.people.len()
+    }
+
+    /// Says how many there were before a page that is not the last: one that brings nobody is
+    /// borne, but not without end.
+    pub(crate) fn turned(&mut self, before: usize) -> Heard<()> {
+        if self.count() == before {
+            self.empty += 1;
+        }
+        if self.empty > EMPTY {
+            Err(endless())
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn close(&mut self) -> Company {
+        // Only what is there may be named, and nothing may be above itself.
+        let mut parents: BTreeMap<String, String> = BTreeMap::new();
+        for (id, one) in &mut self.departments {
+            let Some(parent) = one.parent.take() else {
+                continue;
+            };
+            let mut above = Some(&parent);
+            while let Some(next) = above.filter(|n| *n != id) {
+                above = parents.get(next);
+            }
+            if above.is_none() {
+                parents.insert(id.clone(), parent);
+            }
+        }
+        for (id, parent) in parents {
+            if self.departments.contains_key(&parent)
+                && let Some(one) = self.departments.get_mut(&id)
+            {
+                one.parent = Some(parent);
+            }
+        }
+        for one in self.people.values_mut() {
+            one.departments.retain(|d| self.departments.contains_key(d));
+        }
         Company {
             departments: std::mem::take(&mut self.departments)
                 .into_values()
@@ -258,7 +452,7 @@ impl Book {
     }
 
     fn room(&self) -> Heard<()> {
-        if self.departments.len() + self.people.len() > self.most {
+        if self.count() > self.most {
             return Err(Fault {
                 why: Some(Why::Many),
                 said: Said {
@@ -513,10 +707,39 @@ pub(crate) fn check_token(text: &str) -> Result<(), Error> {
 
 /// Whether it can be what an office calls a person, a department or a message.
 pub(crate) fn is_id(text: &str) -> bool {
+    // `@all` is everybody.
     (1..=128).contains(&text.len())
+        && !text.starts_with('@')
         && text
             .bytes()
             .all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b'|' | b'/' | b'\\'))
+}
+
+/// A phone or a mail address as the offices take them: a Chinese phone without its `+86`.
+pub(crate) fn contact(by: &Contact) -> Result<String, Error> {
+    match by {
+        Contact::Phone(phone) => {
+            let odd = |c: &char| !matches!(c, ' ' | '-' | '(' | ')' | '.');
+            let bare: String = phone.chars().filter(odd).collect();
+            let digits = bare.strip_prefix('+').unwrap_or(&bare);
+            if !(5..=20).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::BadField("phone"));
+            }
+            Ok(bare.strip_prefix("+86").unwrap_or(&bare).to_owned())
+        }
+        Contact::Email(email) => {
+            let odd = |c: char| c.is_whitespace() || c.is_control();
+            let parts = email.split_once('@');
+            let whole = parts.is_some_and(|(name, host)| {
+                !name.is_empty() && !host.is_empty() && !host.contains('@')
+            });
+            if whole && email.len() <= 254 && !email.contains(odd) {
+                Ok(email.clone())
+            } else {
+                Err(Error::BadField("email"))
+            }
+        }
+    }
 }
 
 fn is_state(text: &str) -> bool {

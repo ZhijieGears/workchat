@@ -35,14 +35,15 @@ pub trait Office: Send + Sync {
     /// Sends a message.
     fn send(&self, token: &str, message: &Message) -> Result<Talk<Sent>, Error>;
 
-    /// Changes a card that was sent. `ids` are those of [`Sent`].
-    fn change(&self, token: &str, ids: &[String], card: &Card) -> Result<Talk<()>, Error>;
+    /// Changes a card that was sent. `ids` are those of [`Sent`]; those it could not be done for
+    /// come back.
+    fn change(&self, token: &str, ids: &[String], card: &Card) -> Result<Talk<Vec<Missed>>, Error>;
 
     /// Asks who has read a message.
-    fn seen(&self, token: &str, ids: &[String]) -> Result<Talk<Vec<Seen>>, Error>;
+    fn seen(&self, token: &str, ids: &[String]) -> Result<Talk<Reading>, Error>;
 
-    /// Takes a message back.
-    fn take_back(&self, token: &str, ids: &[String]) -> Result<Talk<()>, Error>;
+    /// Takes a message back. Those of `ids` it could not be done for come back.
+    fn take_back(&self, token: &str, ids: &[String]) -> Result<Talk<Vec<Missed>>, Error>;
 
     /// Reads what the office sends to our address, once it is known to come from there, and says
     /// what to answer.
@@ -53,11 +54,25 @@ pub trait Office: Send + Sync {
 /// [`Talk::hear`] what came back, until it says something other than [`Answer::More`].
 pub struct Talk<T> {
     request: Request<Vec<u8>>,
-    step: Box<Step<T>>,
+    step: Box<dyn Step<T>>,
     over: bool,
 }
 
-pub(crate) type Step<T> = dyn FnMut(&Response<Vec<u8>>) -> Turn<T> + Send;
+/// What goes on in a talk.
+pub(crate) trait Step<T>: Send {
+    fn hear(&mut self, answer: &Response<Vec<u8>>) -> Turn<T>;
+
+    /// What there is already, if it is worth something without the rest.
+    fn give_up(&mut self) -> Option<T> {
+        None
+    }
+}
+
+impl<T, F: FnMut(&Response<Vec<u8>>) -> Turn<T> + Send> Step<T> for F {
+    fn hear(&mut self, answer: &Response<Vec<u8>>) -> Turn<T> {
+        self(answer)
+    }
+}
 
 /// What an answer leads to.
 pub(crate) enum Turn<T> {
@@ -72,11 +87,23 @@ impl<T> Talk<T> {
         request: Request<Vec<u8>>,
         step: impl FnMut(&Response<Vec<u8>>) -> Turn<T> + Send + 'static,
     ) -> Self {
+        Self::with(request, step)
+    }
+
+    pub(crate) fn with(request: Request<Vec<u8>>, step: impl Step<T> + 'static) -> Self {
         Self {
             request,
             step: Box::new(step),
             over: false,
         }
+    }
+
+    /// Ends it before its time: when no answer comes, or it says [`Why::Often`] or
+    /// [`Answer::Unknown`] again and again. For `send` this gives what was sent until now, with
+    /// everybody else in `missed`: [`Why::Unsure`] for those the last request was for, and
+    /// [`Why::Untried`] for the rest. For everything else, and once it is over, `None`.
+    pub fn give_up(mut self) -> Option<T> {
+        if self.over { None } else { self.step.give_up() }
     }
 
     /// The request to send now.
@@ -92,7 +119,7 @@ impl<T> Talk<T> {
                 text: "nothing more was asked".to_owned(),
             });
         }
-        match (self.step)(answer) {
+        match self.step.hear(answer) {
             Turn::More(request) => {
                 self.request = request;
                 Answer::More
@@ -150,6 +177,10 @@ pub enum Why {
     Many,
     /// Something else in the request: read [`Said`].
     Wrong,
+    /// Only in what [`Talk::give_up`] gives: they may have it or not.
+    Unsure,
+    /// Only in what [`Talk::give_up`] gives: it was never tried.
+    Untried,
 }
 
 /// What the office said, for the log.
@@ -189,7 +220,7 @@ pub enum Place {
 }
 
 /// What somebody brings who comes back from the login page.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Back {
     /// They agreed.
     Code {
@@ -205,8 +236,21 @@ pub enum Back {
     },
 }
 
+impl fmt::Debug for Back {
+    /// Without the code: whoever has it can log in.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, state) = match self {
+            Self::Code { state, .. } => ("Code", state),
+            Self::Denied { state } => ("Denied", state),
+        };
+        f.debug_struct(name)
+            .field("state", state)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A login to be asked about.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Login {
     /// The code they brought.
     pub code: String,
@@ -214,6 +258,16 @@ pub struct Login {
     pub back: String,
     /// Where they logged in.
     pub place: Place,
+}
+
+impl fmt::Debug for Login {
+    /// Without the code: whoever has it can log in.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Login")
+            .field("back", &self.back)
+            .field("place", &self.place)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Somebody who works in the company.
@@ -235,7 +289,7 @@ pub struct Person {
     pub title: Option<String>,
     /// Address of the picture.
     pub picture: Option<String>,
-    /// The departments, by id. Empty: directly under the company.
+    /// The departments, by id. Empty: directly under the company, or in none the app may see.
     pub departments: Vec<String>,
     /// The person above them, by id.
     pub boss: Option<String>,
@@ -264,13 +318,15 @@ pub struct Department {
     pub id: String,
     /// The name.
     pub name: String,
-    /// The department it belongs to, by id. `None`: directly under the company.
+    /// The department it belongs to, by id. `None`: directly under the company, or under one the
+    /// app may not see.
     pub parent: Option<String>,
     /// Who leads it, by id.
     pub leads: Vec<String>,
 }
 
-/// All that the app may see, each once.
+/// All that the app may see, each once. The departments make a tree: every one that is named, as
+/// `parent` or in `departments`, is there, and none is above itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Company {
     /// The departments, by id.
@@ -376,7 +432,27 @@ pub struct Sent {
     /// What the office calls it: one or more, as large numbers of people are split. Keep them all.
     pub ids: Vec<String>,
     /// Who does not get it, and why.
-    pub missed: Vec<(String, Why)>,
+    pub missed: Vec<Missed>,
+}
+
+/// Somebody a message did not reach, or a message something could not be done with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missed {
+    /// The id you gave: of the person, or of the message.
+    pub id: String,
+    /// Why.
+    pub why: Why,
+    /// What the office said to it; often nothing.
+    pub said: Said,
+}
+
+/// Who read the messages that were asked about.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reading {
+    /// How it stands with each person.
+    pub people: Vec<Seen>,
+    /// The messages it could not be told for.
+    pub missed: Vec<Missed>,
 }
 
 /// Whether somebody read a message.
@@ -455,8 +531,12 @@ pub enum What {
     Wrote {
         /// Who.
         person: String,
-        /// What; empty if it was not words.
+        /// The words of a text, or of a text with pictures and links in it. Empty for all else.
         text: String,
+        /// What kind of message it was, as the office calls it: `text`, `image`, `file`, `post`.
+        kind: String,
+        /// Whether it was in a group with others.
+        group: bool,
     },
     /// Something else, as the office calls it.
     Other(String),

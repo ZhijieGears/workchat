@@ -11,14 +11,14 @@ use serde_json::{Value, json};
 
 use crate::error::Error;
 use crate::kinds::{
-    Back, Call, Card, Company, Contact, Content, Department, Event, Login, Message, Office, Person,
-    Place, Pushed, Said, Seen, Sent, Standing, Talk, Token, Turn, What, Why,
+    Back, Call, Card, Company, Contact, Content, Department, Event, Login, Message, Missed, Office,
+    Person, Place, Pushed, Reading, Said, Sent, Standing, Talk, Token, Turn, What, Why,
 };
 use crate::seal::Seal;
 use crate::wire::{
     Book, Fault, Heard, Post, ask, asked, came_back, check, check_call, check_code, check_login,
-    check_token, each, find, form, get, hash, is_id, json, list, more, once, outside, phone, post,
-    post_file, post_json, put, reply, short, some, text, texts, token, whole,
+    check_token, contact, each, find, form, get, hash, is_id, json, more, must, once, outside,
+    phone, post, post_file, post_json, put, reply, short, some, text, texts, token, whole,
 };
 
 const HOST: &str = "https://qyapi.weixin.qq.com/cgi-bin";
@@ -181,7 +181,7 @@ fn html(text: &str) -> String {
 fn describe(card: &Card) -> String {
     let mut parts = Vec::new();
     if let Some(state) = &card.state {
-        parts.push(("highlight", state.text.clone()));
+        parts.push(("highlight", short(&state.text, 64)));
     }
     if !card.text.trim().is_empty() {
         parts.push(("normal", card.text.clone()));
@@ -212,7 +212,7 @@ fn uploaded(answer: &Response<Vec<u8>>) -> Heard<String> {
     some(&judge(answer)?, "media_id").ok_or_else(Fault::unclear)
 }
 
-fn sent(answer: &Response<Vec<u8>>, to: &[String]) -> Heard<(String, Vec<(String, Why)>)> {
+fn sent(answer: &Response<Vec<u8>>, to: &[String]) -> Heard<(String, Vec<Missed>)> {
     let value = judge(answer)?;
     let mut missed = Vec::new();
     for (name, why) in [
@@ -222,7 +222,14 @@ fn sent(answer: &Response<Vec<u8>>, to: &[String]) -> Heard<(String, Vec<(String
         for low in text(&value, name).split('|').filter(|p| !p.is_empty()) {
             // They come back in small letters.
             let ours = to.iter().find(|p| p.eq_ignore_ascii_case(low));
-            missed.push((ours.cloned().unwrap_or_else(|| low.to_owned()), why));
+            missed.push(Missed {
+                id: ours.cloned().unwrap_or_else(|| low.to_owned()),
+                why,
+                said: Said {
+                    code: "0".to_owned(),
+                    text: name.to_owned(),
+                },
+            });
         }
     }
     Ok((text(&value, "msgid"), missed))
@@ -296,6 +303,13 @@ impl Office for WeCom {
         Ok(Talk::new(request, move |answer| {
             let value = match judge(answer) {
                 Ok(value) => value,
+                // What is private is not told; who it is, is known.
+                Err(fault) if !known.is_empty() && !fault.is(Why::Often) && fault.why.is_some() => {
+                    return Turn::Done(Person {
+                        id: std::mem::take(&mut known),
+                        ..Person::default()
+                    });
+                }
                 Err(fault) => return fault.turn(),
             };
             let id = text(&value, "userid");
@@ -334,17 +348,23 @@ impl Office for WeCom {
         let token = token.to_owned();
         let mut book = Book::new(most);
         let mut left: Option<VecDeque<String>> = None;
+        // Whether the department asked about may be gone.
+        let mut gone = false;
         Ok(Talk::new(request, move |answer| {
             let mut read = || -> Heard<()> {
-                let value = judge(answer)?;
+                let value = match judge(answer) {
+                    // Closed since the list was made: nobody is in it any more.
+                    Err(fault) if fault.is(Why::NotFound) && gone => return Ok(()),
+                    other => other?,
+                };
                 if left.is_some() {
-                    for one in list(&value, "userlist") {
+                    for one in must(&value, "userlist")? {
                         book.person(person(one))?;
                     }
                     return Ok(());
                 }
                 let mut ids = VecDeque::new();
-                for one in list(&value, "department") {
+                for one in must(&value, "department")? {
                     let one = department(one);
                     ids.push_back(one.id.clone());
                     if one.id != ROOT {
@@ -358,7 +378,10 @@ impl Office for WeCom {
                 return fault.turn();
             }
             match left.as_mut().and_then(VecDeque::pop_front) {
-                Some(id) => more(get(&at("user/list", &token, &[("department_id", &id)]))),
+                Some(id) => {
+                    gone = id != ROOT;
+                    more(get(&at("user/list", &token, &[("department_id", &id)])))
+                }
                 None => Turn::Done(book.close()),
             }
         }))
@@ -382,22 +405,16 @@ impl Office for WeCom {
 
     fn find(&self, token: &str, by: &Contact) -> Result<Talk<Option<String>>, Error> {
         check_token(token)?;
+        let bare = contact(by)?;
         let (first, second) = match by {
-            Contact::Phone(phone) => {
-                let bare = phone.strip_prefix("+86").unwrap_or(phone);
-                if !(5..=32).contains(&bare.len()) {
-                    return Err(Error::BadField("phone"));
-                }
+            Contact::Phone(_) => {
                 let address = at("user/getuserid", token, &[]);
                 (post_json(&address, &json!({ "mobile": bare }))?, None)
             }
-            Contact::Email(email) => {
-                if !email.contains('@') {
-                    return Err(Error::BadField("email"));
-                }
+            Contact::Email(_) => {
                 let address = at("user/get_userid_by_email", token, &[]);
                 let make =
-                    |kind: u8| post_json(&address, &json!({ "email": email, "email_type": kind }));
+                    |kind: u8| post_json(&address, &json!({ "email": bare, "email_type": kind }));
                 // The address in the company first, and then their own.
                 (make(1)?, Some(make(2)?))
             }
@@ -473,21 +490,21 @@ impl Office for WeCom {
         )
     }
 
-    fn change(&self, _: &str, _: &[String], _: &Card) -> Result<Talk<()>, Error> {
+    fn change(&self, _: &str, _: &[String], _: &Card) -> Result<Talk<Vec<Missed>>, Error> {
         Err(Error::NotOffered("change"))
     }
 
-    fn seen(&self, _: &str, _: &[String]) -> Result<Talk<Vec<Seen>>, Error> {
+    fn seen(&self, _: &str, _: &[String]) -> Result<Talk<Reading>, Error> {
         Err(Error::NotOffered("seen"))
     }
 
-    fn take_back(&self, token: &str, ids: &[String]) -> Result<Talk<()>, Error> {
+    fn take_back(&self, token: &str, ids: &[String]) -> Result<Talk<Vec<Missed>>, Error> {
         check_token(token)?;
         let address = at("message/recall", token, &[]);
         each(
             ids,
             move |id| post_json(&address, &json!({ "msgid": id })),
-            |(), _, answer| judge(answer).map(|_| None),
+            |_, _, answer| judge(answer).map(|_| None),
         )
     }
 
@@ -498,6 +515,10 @@ impl Office for WeCom {
         let (signature, time, nonce) = (part("msg_signature"), part("timestamp"), part("nonce"));
         if sent.method() == Method::GET {
             let text = seal.open(&signature, &time, &nonce, &part("echostr"))?;
+            // A push somebody recorded is signed, too, and must not be read out to them.
+            if text.contains('<') || text.len() > 256 {
+                return Err(Error::Damaged);
+            }
             return Ok(Pushed {
                 events: Vec::new(),
                 reply: reply("text/plain; charset=utf-8", text.into_bytes()),
@@ -527,13 +548,30 @@ fn event(text: &str) -> Result<Event, Error> {
             },
             "delete_user" => What::PersonGone(who),
             "create_party" | "update_party" | "delete_party" => What::Departments,
-            _ => What::Other(change),
+            _ => What::Other(change.clone()),
         },
         ("event", name) => What::Other(name.to_owned()),
-        (_, _) => What::Wrote {
+        (kind, _) => What::Wrote {
             person: part("FromUserName"),
             text: part("Content"),
+            kind: kind.to_owned(),
+            group: false,
         },
+    };
+    let nobody = match &what {
+        What::Person(who) | What::PersonGone(who) => who.is_empty(),
+        What::PersonRenamed { old, .. } => old.is_empty(),
+        What::Wrote { person, .. } => person.is_empty(),
+        _ => false,
+    };
+    let what = if nobody {
+        What::Other(if change.is_empty() {
+            part("MsgType")
+        } else {
+            change
+        })
+    } else {
+        what
     };
     let number = part("MsgId");
     Ok(Event {

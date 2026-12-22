@@ -1,6 +1,6 @@
 use workchat::{
-    Contact, Content, DingTalk, DingTalkKeys, Error, Feishu, FeishuKeys, Login, Message, Office,
-    Place, WeCom, WeComKeys,
+    Answer, Contact, Content, DingTalk, DingTalkKeys, Error, Feishu, FeishuKeys, Login, Message,
+    Office, Place, WeCom, WeComKeys, Why,
 };
 
 use crate::common::{answer, card, file, message};
@@ -52,6 +52,8 @@ fn bad_messages_are_found_before_anything_is_sent() {
     bad("to", &|m| m.to.clear());
     bad("to", &|m| m.to = vec!["a|b".to_owned()]);
     bad("to", &|m| m.to = vec!["a".to_owned(); 10_001]);
+    // Everybody.
+    bad("to", &|m| m.to = vec!["ada".to_owned(), "@all".to_owned()]);
     bad("text", &|m| m.what = Content::Text(" ".to_owned()));
     bad("text", &|m| m.what = Content::Text("a".repeat(200_000)));
     let change = |m: &mut Message, link: &str| {
@@ -115,6 +117,59 @@ fn nothing_shows_a_secret_when_printed() {
         let mail = mail.unwrap();
         let headers = format!("{:?}", mail.request().headers());
         assert!(!headers.contains("T0KEN"), "{headers}");
+        let back = "/back?code=C0DE&authCode=C0DE&state=S1".parse().unwrap();
+        let back = office.came_back(&back).unwrap();
+        assert!(!format!("{back:?}").contains("C0DE") && format!("{back:?}").contains("S1"));
+    }
+    let login = Login {
+        code: "C0DE".to_owned(),
+        ..Login::default()
+    };
+    assert!(!format!("{login:?}").contains("C0DE"));
+}
+
+#[test]
+fn an_office_in_trouble_says_so_itself() {
+    for office in offices() {
+        let hear = |status, body| office.token().unwrap().hear(&answer(status, body));
+        let Answer::Unknown(said) = hear(500, r#"{"code":2200,"msg":"Internal Error"}"#) else {
+            panic!()
+        };
+        assert_eq!(
+            (said.code.as_str(), said.text.as_str()),
+            ("2200", "Internal Error")
+        );
+        let Answer::Unknown(said) = hear(502, "<html>") else {
+            panic!()
+        };
+        assert_eq!(said.code, "502");
+        // It will not be smaller the next time.
+        assert!(matches!(
+            hear(413, "<html>"),
+            Answer::Refused(Why::Wrong, _)
+        ));
+    }
+}
+
+#[test]
+fn phones_and_mail_addresses_are_sent_as_the_offices_take_them() {
+    for office in offices() {
+        let find = |by: Contact| office.find("T1", &by);
+        let phone = |text: &str| find(Contact::Phone(text.to_owned()));
+        let asked = phone("+86 138-0013 8000").unwrap();
+        let body = String::from_utf8_lossy(asked.request().body()).into_owned();
+        assert!(
+            body.contains("13800138000") && !body.contains("86"),
+            "{body}"
+        );
+        for bad in ["", "+86", "12a45678", "+49 +151123456"] {
+            assert_eq!(phone(bad).unwrap_err(), Error::BadField("phone"));
+        }
+        for bad in ["a@b.c\n", "ada", "@b.c", "a@b@c", "a b@c.d"] {
+            let error = find(Contact::Email(bad.to_owned())).unwrap_err();
+            let own = matches!(error, Error::BadField("email") | Error::NotOffered("email"));
+            assert!(own, "{bad:?} {error}");
+        }
     }
 }
 

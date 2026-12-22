@@ -9,14 +9,15 @@ use serde_json::{Value, json};
 use crate::error::Error;
 use crate::kinds::{
     Back, Call, Card, Colour, Company, Contact, Content, Department, Event, How, Login, Message,
-    Office, Person, Place, Pushed, Said, Seen, Sent, Standing, State, Talk, Token, Turn, What, Why,
+    Missed, Office, Person, Place, Pushed, Reading, Said, Seen, Sent, Standing, State, Talk, Token,
+    Turn, What, Why,
 };
 use crate::seal::Seal;
 use crate::wire::{
     Book, Fault, Heard, Post, ask, asked, came_back, check, check_call, check_card, check_code,
-    check_login, check_token, each, flag, form, hash, is_id, is_token, json as read_json, list,
-    millis, more, once, outside, phone, post, post_file, post_form, post_json, put, reply, request,
-    short, some, text, texts, token, whole,
+    check_login, check_token, contact, each, find, flag, form, hash, is_id, is_token,
+    json as read_json, millis, more, must, once, outside, page, phone, post, post_file, post_form,
+    post_json, put, reply, request, short, some, text, texts, token, whole,
 };
 
 const HOST: &str = "https://oapi.dingtalk.com";
@@ -136,7 +137,7 @@ fn oa(card: &Card, most: usize) -> Value {
     });
     if let Some(state) = &card.state {
         let bar = json!({
-            "status_value": state.text,
+            "status_value": short(&state.text, 64),
             "status_bg": colour(state.colour),
         });
         put(&mut oa, "status_bar", bar);
@@ -239,10 +240,19 @@ fn uploaded(answer: &Response<Vec<u8>>) -> Heard<String> {
     some(&judge(answer)?, "media_id").ok_or_else(Fault::unclear)
 }
 
-fn sent(answer: &Response<Vec<u8>>, _: &[String]) -> Heard<(String, Vec<(String, Why)>)> {
+fn sent(answer: &Response<Vec<u8>>, _: &[String]) -> Heard<(String, Vec<Missed>)> {
     let value = judge(answer)?;
     let id = some(&value, "task_id").ok_or_else(Fault::unclear)?;
     Ok((id, Vec::new()))
+}
+
+/// What a department answers that is not there any more: nobody, or none.
+fn gone(people: bool) -> Value {
+    if people {
+        json!({ "result": { "has_more": false, "list": [] } })
+    } else {
+        json!({ "result": [] })
+    }
 }
 
 /// What is asked next when somebody logs in.
@@ -403,25 +413,33 @@ impl Office for DingTalk {
         let mut open: VecDeque<String> = VecDeque::new();
         let mut all: VecDeque<String> = VecDeque::from([ROOT.to_owned()]);
         let mut now: Option<String> = None;
+        let mut asked = String::new();
         Ok(Talk::new(first, move |answer| {
             let mut next = || -> Heard<Turn<Company>> {
-                let value = judge(answer)?;
+                let value = match judge(answer) {
+                    // Closed since the list was made: nobody is in it any more.
+                    Err(fault) if fault.is(Why::NotFound) && now.as_deref() != Some(ROOT) => {
+                        gone(now.is_some())
+                    }
+                    other => other?,
+                };
                 if let Some(id) = &now {
-                    for one in list(&value, "result/list") {
+                    let before = book.count();
+                    let page = page(&value, "result", ["list", "next_cursor"], &asked)?;
+                    for one in page.items {
                         let one_person = person(one);
                         if flag(one, "leader") {
                             book.lead(id, &one_person.id);
                         }
                         book.person(one_person)?;
                     }
-                    let cursor = some(&value, "result/next_cursor");
-                    if flag(&value, "result/has_more")
-                        && let Some(cursor) = cursor
-                    {
-                        return Ok(more(people(id, &cursor)));
+                    if let Some(next) = page.next {
+                        book.turned(before)?;
+                        asked = next;
+                        return Ok(more(people(id, &asked)));
                     }
                 } else {
-                    for one in list(&value, "result") {
+                    for one in must(&value, "result")? {
                         let one = Department {
                             id: text(one, "dept_id"),
                             name: text(one, "name"),
@@ -439,8 +457,9 @@ impl Office for DingTalk {
                     }
                 }
                 now = all.pop_front();
+                "0".clone_into(&mut asked);
                 Ok(match &now {
-                    Some(id) => more(people(id, "0")),
+                    Some(id) => more(people(id, &asked)),
                     None => Turn::Done(book.close()),
                 })
             };
@@ -471,16 +490,13 @@ impl Office for DingTalk {
 
     fn find(&self, token: &str, by: &Contact) -> Result<Talk<Option<String>>, Error> {
         check_token(token)?;
-        let Contact::Phone(phone) = by else {
+        if matches!(by, Contact::Email(_)) {
             return Err(Error::NotOffered("email"));
-        };
-        let bare = phone.strip_prefix("+86").unwrap_or(phone);
-        if !(5..=32).contains(&bare.len()) {
-            return Err(Error::BadField("phone"));
         }
+        let bare = contact(by)?;
         let request = post_form(
             &at("topapi/v2/user/getbymobile", token),
-            &[("mobile", bare)],
+            &[("mobile", bare.as_str())],
         )?;
         Ok(ask(request, |answer| match judge(answer) {
             Ok(value) => Ok(some(&value, "result/userid")),
@@ -542,7 +558,7 @@ impl Office for DingTalk {
         )
     }
 
-    fn change(&self, token: &str, ids: &[String], card: &Card) -> Result<Talk<()>, Error> {
+    fn change(&self, token: &str, ids: &[String], card: &Card) -> Result<Talk<Vec<Missed>>, Error> {
         check_token(token)?;
         check_card(card)?;
         let State { text, colour: tone } = card.state.clone().ok_or(Error::BadField("state"))?;
@@ -552,22 +568,25 @@ impl Office for DingTalk {
             let fields = [
                 ("agent_id", agent.as_str()),
                 ("task_id", id),
-                ("status_value", &text),
+                ("status_value", &short(&text, 64)),
                 ("status_bg", colour(tone)),
             ];
             post_form(&address, &fields)
         };
-        each(ids, make, |(), _, answer| judge(answer).map(|_| None))
+        each(ids, make, |_, _, answer| judge(answer).map(|_| None))
     }
 
-    fn seen(&self, token: &str, ids: &[String]) -> Result<Talk<Vec<Seen>>, Error> {
+    fn seen(&self, token: &str, ids: &[String]) -> Result<Talk<Reading>, Error> {
         check_token(token)?;
         let address = at("topapi/message/corpconversation/getsendresult", token);
         let agent = self.keys.agent.to_string();
         let make =
             move |id: &str| post_form(&address, &[("agent_id", agent.as_str()), ("task_id", id)]);
-        each(ids, make, |out: &mut Vec<Seen>, _, answer| {
+        each(ids, make, |out: &mut Reading, _, answer| {
             let value = judge(answer)?;
+            if !find(&value, "send_result").is_some_and(Value::is_object) {
+                return Err(Fault::unclear());
+            }
             for (name, how) in [
                 ("read_user_id_list", How::Read),
                 ("unread_user_id_list", How::Unread),
@@ -576,13 +595,14 @@ impl Office for DingTalk {
                 ("failed_user_id_list", How::Missed(Why::Wrong)),
             ] {
                 let people = texts(&value, &format!("send_result/{name}"));
-                out.extend(people.into_iter().map(|person| Seen { person, how }));
+                out.people
+                    .extend(people.into_iter().map(|person| Seen { person, how }));
             }
             Ok(None)
         })
     }
 
-    fn take_back(&self, token: &str, ids: &[String]) -> Result<Talk<()>, Error> {
+    fn take_back(&self, token: &str, ids: &[String]) -> Result<Talk<Vec<Missed>>, Error> {
         check_token(token)?;
         let address = at("topapi/message/corpconversation/recall", token);
         let agent = self.keys.agent.to_string();
@@ -592,7 +612,7 @@ impl Office for DingTalk {
                 &[("agent_id", agent.as_str()), ("msg_task_id", id)],
             )
         };
-        each(ids, make, |(), _, answer| judge(answer).map(|_| None))
+        each(ids, make, |_, _, answer| judge(answer).map(|_| None))
     }
 
     fn events(&self, sent: &Request<Vec<u8>>, call: &Call) -> Result<Pushed, Error> {
@@ -644,7 +664,10 @@ fn events(words: &str) -> Result<Vec<Event>, Error> {
     let whom = either("UserId", "userId");
     let mut people = texts(&value, whom);
     people.extend(some(&value, whom));
+    people.retain(|p| !p.trim().is_empty());
     let what: Vec<What> = match kind.as_str() {
+        // It does not say who.
+        about if about.starts_with("user_") && people.is_empty() => vec![What::Other(kind)],
         "user_add_org" | "user_modify_org" | "user_active_org" => {
             people.into_iter().map(What::Person).collect()
         }

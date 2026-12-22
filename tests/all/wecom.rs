@@ -204,11 +204,13 @@ fn a_card_is_sent_and_taken_back() {
         })
     );
     assert_eq!(out.ids, ["m1"]);
-    assert_eq!(out.missed, [("Ada".to_owned(), Why::NotFound)]);
-    let (sent, ()) = done(
+    let missed = &out.missed[0];
+    assert_eq!((missed.id.as_str(), missed.why), ("Ada", Why::NotFound));
+    let (sent, none) = done(
         wecom.take_back("T1", &["m1".to_owned()]).unwrap(),
         &[r#"{"errcode":0}"#],
     );
+    assert_eq!(none, []);
     assert_eq!(sent[0].json(), json!({"msgid": "m1"}));
     assert_eq!(
         wecom.seen("T1", &out.ids).unwrap_err(),
@@ -246,7 +248,18 @@ fn thousands_get_it_in_several_requests() {
     let rights = r#"{"errcode":48002,"errmsg":"api forbidden"}"#;
     let (_, out) = done(wecom.send("T1", &text).unwrap(), &[good, rights]);
     assert_eq!((out.ids.len(), out.missed.len()), (1, 1_500));
-    assert_eq!(out.missed[0], ("p1000".to_owned(), Why::Rights));
+    let missed = &out.missed[0];
+    assert_eq!((missed.id.as_str(), missed.why), ("p1000", Why::Rights));
+    assert_eq!(missed.said.text, "api forbidden");
+    // No answer to the second: what was sent is known all the same.
+    let mut talk = wecom.send("T1", &text).unwrap();
+    assert!(matches!(talk.hear(&answer(200, good)), Answer::More));
+    assert!(matches!(talk.hear(&answer(502, "")), Answer::Unknown(_)));
+    let out = talk.give_up().unwrap();
+    assert_eq!(out.ids, ["m1"]);
+    let of = |why| out.missed.iter().filter(|m| m.why == why).count();
+    assert_eq!((of(Why::Unsure), of(Why::Untried)), (1000, 500));
+    assert!(wecom.take_back("T1", &out.ids).unwrap().give_up().is_none());
 }
 
 #[test]
@@ -310,7 +323,9 @@ fn what_they_push_is_opened() {
         event.what,
         What::Wrote {
             person: "mycreate".to_owned(),
-            text: "hello".to_owned()
+            text: "hello".to_owned(),
+            kind: "text".to_owned(),
+            group: false
         }
     );
     let bad = at("477715d11cdb4164915debcba66cb864d751f3e7");
@@ -383,6 +398,11 @@ fn events_are_read() {
     );
     assert_eq!(change("delete_user", ""), What::PersonGone(ada()));
     assert_eq!(change("update_party", ""), What::Departments);
+    // Nobody is named.
+    assert_eq!(
+        read("<Event>change_contact</Event><ChangeType>delete_user</ChangeType>"),
+        What::Other("delete_user".to_owned())
+    );
     assert_eq!(
         read("<Event>enter_agent</Event>"),
         What::Other("enter_agent".to_owned())
@@ -400,6 +420,55 @@ fn the_address_is_tried_out() {
     let out = wecom().events(&ask, &call()).unwrap();
     assert!(out.events.is_empty());
     assert_eq!(out.reply.body(), b"1616140317555161061");
+    // A push somebody recorded is not read out to them.
+    let (secret, signature) = closed("<xml><Content>private</Content></xml>");
+    let secret = secret.replace('+', "%2B").replace('=', "%3D");
+    let address = format!("/push?timestamp=1&nonce=2&msg_signature={signature}&echostr={secret}");
+    let ask = Request::get(address).body(Vec::new()).unwrap();
+    assert_eq!(wecom().events(&ask, &call()).unwrap_err(), Error::Damaged);
+}
+
+#[test]
+fn a_company_that_is_read_in_part_is_not_a_company() {
+    let company = || wecom().company("T1", 100).unwrap();
+    // No list is not an empty one.
+    let (_, none) = play(company(), &[r#"{"errcode":0}"#]);
+    assert!(matches!(none, Answer::Unknown(_)));
+    let (_, none) = play(company(), &[DEPARTMENTS, r#"{"errcode":0}"#]);
+    assert!(matches!(none, Answer::Unknown(_)));
+    // Closed while it was read: nobody is in it.
+    let nobody = r#"{"errcode":0,"userlist":[]}"#;
+    let gone = r#"{"errcode":60003,"errmsg":"department not found"}"#;
+    let (_, out) = done(company(), &[DEPARTMENTS, nobody, gone, nobody]);
+    assert_eq!(out.departments.len(), 2);
+    // Above themselves, or under one that is not there.
+    let ring = r#"{"errcode":0,"department":[
+        {"id":2,"parentid":3},{"id":3,"parentid":4},{"id":4,"parentid":2},{"id":5,"parentid":5},{"id":6,"parentid":99},{"id":7,"parentid":6}]}"#;
+    let (_, out) = done(
+        company(),
+        &[ring, nobody, nobody, nobody, nobody, nobody, nobody],
+    );
+    let parents: Vec<_> = out
+        .departments
+        .iter()
+        .map(|d| d.parent.as_deref())
+        .collect();
+    assert_eq!(parents, [Some("3"), Some("4"), None, None, None, Some("6")]);
+}
+
+#[test]
+fn a_login_holds_without_what_is_private() {
+    let mut keys = keys();
+    keys.private = true;
+    let wecom = WeCom::new(&keys).unwrap();
+    let login = Login {
+        code: "C1".to_owned(),
+        ..Login::default()
+    };
+    let first = r#"{"errcode":0,"userid":"ada","user_ticket":"t"}"#;
+    let refused = r#"{"errcode":60011,"errmsg":"no privilege"}"#;
+    let (_, person) = done(wecom.who("T1", &login).unwrap(), &[first, refused]);
+    assert_eq!((person.id.as_str(), person.phone), ("ada", None));
 }
 
 #[test]

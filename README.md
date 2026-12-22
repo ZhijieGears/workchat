@@ -63,7 +63,8 @@ fn run<T>(
             Some(Answer::Refused(..) | Answer::Unknown(_)) | None => tries += 1,
         }
         if tries == 4 {
-            return Err("later".into());
+            // Of a message some may have it already: this says who.
+            return talk.give_up().ok_or("later".into());
         }
         // Wait here: a second, then longer.
     }
@@ -90,6 +91,8 @@ assert_eq!((token.text.as_str(), token.seconds), ("t-1", 7200));
 # Ok(())
 # }
 ```
+
+If nothing comes any more, `give_up` ends a `send` with what was sent until then; see below. For all other matters it gives `None`: begin again later.
 
 **Keep the token and share it.** Everything else takes `&token.text`. Ask for a new one some minutes before `seconds` are over, one at a time, and once after `Refused(Why::Token, _)`; the offices count how often you ask. After `Token` begin again with a new `Talk`.
 
@@ -140,7 +143,7 @@ match wecom.came_back(&came)? {
 
 ### The people of the company
 
-`company(token, most)` gives all departments and people the app may see, each once. It takes one request for each department and more for large ones, so do it at night, and in between one person at a time when an event says so.
+`company(token, most)` gives all departments and people the app may see, each once. It takes one request for each department, two at DingTalk, and more for large ones, so do it at night, and in between one person at a time when an event says so.
 
 ```rust
 use workchat::{DingTalk, DingTalkKeys, Office, Standing};
@@ -173,6 +176,8 @@ assert_eq!(company.people[0].standing, Standing::Active);
 ```
 
 - The company itself is no department: `parent: None` and an empty `departments` mean directly under it.
+- The departments are a tree: `parent` and `departments` only name what is in the list. One under a department the app may not see has `parent: None`.
+- If the office leaves a list out, or gives it no end, you get `Unknown` and never a part of the company.
 - Who is not in there any more has left, or the app may no longer see them. If suddenly many are missing, somebody changed what the app may see: ask a person before you close accounts.
 - More than `most` departments and people together: `Refused(Why::Many, _)`.
 
@@ -195,11 +200,13 @@ let message = Message {
 # let _ = message;
 ```
 
-`send(token, &message)` gives `Sent { ids, missed }`. Keep all `ids`: `change`, `seen` and `take_back` take them. `missed` has who does not get it, and why. If it breaks off when some have it already, you get `Done` with the others in `missed`, not `Refused`.
+`send(token, &message)` gives `Sent { ids, missed }`. Keep all `ids`: `change`, `seen` and `take_back` take them. `missed` has who does not get it, why, and what the office said to it. What concerns some people only, as somebody who left, does not stop it. If it breaks off when some have it already, you get `Done` with the others in `missed`, not `Refused`. DingTalk does not say at once whom it does not know; ask `seen` some minutes later.
+
+If answers stay away or say `Often` again and again, `talk.give_up()` gives the same `Sent`: with `Why::Unsure` in `missed` are those the last request was for, who may have it, and with `Why::Untried` those it never came to. Send a new message to these.
 
 **Sent twice?** After `Unknown` or no answer the message may be there. Sending the same request again is safe
 
-- at Feishu for an hour: it knows `number` and person again. This holds for a new `Talk`, too, if number, people and words are the same;
+- at Feishu for an hour: it knows number, person and content again, also in a new `Talk`. What differs in one of them is another message: so give two that say the same, and are both to come, two numbers;
 - at WeCom for as long as `same_within` says; 0 is not at all. It goes by the words and the people, not by `number`: the same reminder twice within that time comes once;
 - at DingTalk always: it gives nobody the same words twice on one day. So put into a reminder what makes it different, as the time.
 
@@ -216,9 +223,9 @@ What fits, and what becomes of the rest:
 
 A text, file or picture that is too large is `bad_field`. What is too long in the title and text of a card is cut, with `…`; if the rows alone are too large, `bad_field: card`. WeCom shows as many rows as there is room for, DingTalk the first six.
 
-Nobody can be called by a text (`<at>` at Feishu), and nothing in a card is read as HTML or Markdown. WeCom makes links of `<a href>` in a text: take what others wrote out of texts, or put it into a card.
+Of a `state` 64 letters are shown. Nobody can be called by a text (`<at>` at Feishu), and nothing in a card is read as HTML or Markdown. WeCom makes links of `<a href>` in a text, and Feishu of `[words](address)`: take what others wrote out of texts, or put it into a card.
 
-`change(token, &ids, &card)` puts the card in the place of the first one, at DingTalk only `card.state`, which must be there.
+`change(token, &ids, &card)` puts the card in the place of the first one, at DingTalk only `card.state`, which must be there. `change` and `take_back` give a `Vec<Missed>`, the messages it could not be done for, and go on with the others: empty is all done. `seen` gives `Reading { people, missed }`.
 
 ### What the office tells you
 
@@ -252,16 +259,16 @@ match feishu.events(&request, &call) {
                 What::PersonRenamed { old, new } => println!("{old} is {new} now"),
                 What::Departments => println!("ask for the company again"),
                 What::Read { person, ids } => println!("{person} read {ids:?}"),
-                What::Wrote { person, text } => println!("{person}: {text}"),
+                // `text` is empty for a picture or a file.
+                What::Wrote { person, text, kind, group } => println!("{person}: {kind} {text} {group}"),
                 What::Other(name) => println!("{name}: nothing to do"),
             }
         }
         // First store the events, then answer with `pushed.reply`.
     }
     Err(Error::BadSignature | Error::NotOurs) => println!("answer 403"),
-    Err(error) => {
-        assert_eq!(error, Error::Damaged); // log it, answer 400
-    }
+    // `Damaged`; or our own fault: no `push_key` set, or a bad `random`.
+    Err(error) => println!("log {error}, answer 400"),
 }
 # Ok(())
 # }
@@ -269,6 +276,8 @@ match feishu.events(&request, &call) {
 
 - Store and answer at once, and do the work later: WeCom waits 1 second, DingTalk 1.5, Feishu 3; then they send it again. They may send the same twice, and in another order.
 - An event may also get lost, so ask for the whole company once a day.
+- A wrong `Verification Token` at Feishu is `BadSignature`; `NotOurs` is signed rightly, for another app or company.
+- Feishu tells what is written in groups the app is in, too: `group` is `true`. You can only write to the person.
 - An old push somebody recorded is signed, too: keep the ids of a few days. Asking for a person again does no harm.
 
 ## Set up at the office
@@ -283,17 +292,17 @@ What the app may not see is missing from the answers, or they are `Refused(Why::
 
 ## All there is
 
-Everything is `Clone`, `Debug` and comparable by `==` unless said. Nothing shows a secret when printed.
+Everything is `Clone`, `Debug` and comparable by `==` unless said. Nothing shows a secret, a token or the code of a login when printed with `{:?}`.
 
 | | |
 |---|---|
 | `WeCom::new(&WeComKeys)`, `DingTalk::new`, `Feishu::new` | `Result<_, Error>`; `Clone`, not `==` |
-| `WeComKeys` | `corp`, `agent: u32`, `secret`, `private: bool`, `same_within: u32` (seconds, up to 14,400), `push_token`, `push_key` (43 letters) |
-| `DingTalkKeys` | `app` (Client ID), `secret`, `agent: u64`, `corp` (may be empty), `push_token`, `push_key` (43 letters) |
-| `FeishuKeys` | `app`, `secret`, `ids: Ids`, `push_token`, `push_key` |
+| `WeComKeys`, not `==` | `corp`, `agent: u32`, `secret`, `private: bool`, `same_within: u32` (seconds, up to 14,400), `push_token`, `push_key` (43 letters) |
+| `DingTalkKeys`, not `==` | `app` (Client ID), `secret`, `agent: u64`, `corp` (may be empty), `push_token`, `push_key` (43 letters) |
+| `FeishuKeys`, not `==` | `app`, `secret`, `ids: Ids`, `push_token`, `push_key` |
 | `Ids` | `Open` (another id for every app; the default), `User` (the same for all apps of the company; needs `contact:user.employee_id:readonly`); `Copy`. Never change it later |
 | `trait Office` | see below; `Send + Sync` |
-| `Talk<T>` | `request(&self) -> &Request<Vec<u8>>`, `hear(&mut self, &Response<Vec<u8>>) -> Answer<T>`; `Send`, not `Clone`, not `==` |
+| `Talk<T>` | `request(&self) -> &Request<Vec<u8>>`, `hear(&mut self, &Response<Vec<u8>>) -> Answer<T>`, `give_up(self) -> Option<T>`; `Send`, not `Clone`, not `==` |
 | `Answer<T>` | `More`, `Done(T)`, `Refused(Why, Said)`, `Unknown(Said)` |
 | `Said` | `code`, `text`: the office's own words, for the log |
 | `Token` | `text`, `seconds: u32` |
@@ -304,36 +313,38 @@ Everything is `Clone`, `Debug` and comparable by `==` unless said. Nothing shows
 | `Standing` | `Active` (also if the office does not say), `Waiting` (never logged in to the office), `Stopped`, `Gone`; `Copy` |
 | `Department` | `id`, `name`, `parent: Option<String>`, `leads: Vec<String>` |
 | `Company` | `departments: Vec<Department>`, `people: Vec<Person>`, both by id |
-| `Contact` | `Phone(String)` as `+8613800138000`, `Email(String)` |
+| `Contact` | `Phone(String)` as `+8613800138000`, with spaces, `-`, `.` or `()` if you like; `Email(String)` |
 | `Message` | `number` (1 to 64 letters, digits, `-`, `_`), `to: Vec<String>` (1 to 10,000), `what: Content` |
 | `Content` | `Text(String)`, `Card(Card)`, `Picture(File)`, `File(File)` |
-| `Card` | `title`, `text`, `rows: Vec<(String, String)>`, `link` (`https://` or `http://`), `button`, `state: Option<State>` |
+| `Card` | `title`, `text`, `rows: Vec<(String, String)>`, `link` (begins with `https://` or `http://`, ASCII only, up to 2,048 letters), `button`, `state: Option<State>` |
 | `State` | `text`, `colour: Colour` |
 | `Colour` | `Grey` (the default), `Orange`, `Green`, `Red`; `Copy` |
-| `File` | `name` with its ending, `bytes: Vec<u8>` |
-| `Sent` | `ids: Vec<String>`, `missed: Vec<(String, Why)>` |
+| `File` | `name` with its ending, up to 200 bytes, without `/`, `\`, `"` and control letters; `bytes: Vec<u8>` |
+| `Sent` | `ids: Vec<String>`, `missed: Vec<Missed>` |
+| `Missed` | `id`: of the person, or of the message; `why: Why`, `said: Said` |
+| `Reading` | `people: Vec<Seen>`, `missed: Vec<Missed>` |
 | `Seen` | `person: String`, `how: How` |
 | `How` | `Read`, `Unread`, `Missed(Why)`; `Copy`. Feishu only tells who has read it |
 | `Call` | `now: Timestamp`, `random: String` (16 to 32 letters and digits) |
 | `Pushed` | `events: Vec<Event>`, `reply: Response<Vec<u8>>`; not `==` |
 | `Event` | `id: String`, `at: Option<Timestamp>`, `what: What` |
-| `What` | `Person(String)`, `PersonGone(String)`, `PersonRenamed { old, new }` (WeCom), `Departments`, `Read { person, ids }` (Feishu), `Wrote { person, text }`, `Other(String)` |
+| `What` | `Person(String)`, `PersonGone(String)`, `PersonRenamed { old, new }` (WeCom), `Departments`, `Read { person, ids }` (Feishu), `Wrote { person, text, kind, group: bool }`, `Other(String)` |
 
-`Default` have `*Keys`, `Ids`, `Said`, `Place`, `Login`, `Person`, `Standing`, `Department`, `Company`, `Card`, `Colour`, `Sent`. Names without a type are `String`.
+`Default` have `*Keys`, `Ids`, `Said`, `Place`, `Login`, `Person`, `Standing`, `Department`, `Company`, `Card`, `Colour`, `Sent`, `Reading`. Names without a type are `String`.
 
 | `Office` | gives `Result<_, Error>` of |
 |---|---|
 | `token(&self)` | `Talk<Token>` |
-| `login_page(&self, back: &str, state: &str, place: Place)` | `String`. `state`: 1 to 128 letters and digits |
+| `login_page(&self, back: &str, state: &str, place: Place)` | `String`. `state`: 1 to 128 letters and digits; `back` as `link` above |
 | `came_back(&self, &Uri)` | `Back`. An address or only its path and query |
 | `who(&self, token: &str, &Login)` | `Talk<Person>`; often little more than `id` |
 | `company(&self, token: &str, most: usize)` | `Talk<Company>` |
 | `person(&self, token: &str, id: &str)` | `Talk<Option<Person>>` |
 | `find(&self, token: &str, &Contact)` | `Talk<Option<String>>`: the id. At WeCom too many wrong phones shut it for a day |
 | `send(&self, token: &str, &Message)` | `Talk<Sent>` |
-| `change(&self, token: &str, ids: &[String], &Card)` | `Talk<()>` |
-| `seen(&self, token: &str, ids: &[String])` | `Talk<Vec<Seen>>` |
-| `take_back(&self, token: &str, ids: &[String])` | `Talk<()>` |
+| `change(&self, token: &str, ids: &[String], &Card)` | `Talk<Vec<Missed>>` |
+| `seen(&self, token: &str, ids: &[String])` | `Talk<Reading>` |
+| `take_back(&self, token: &str, ids: &[String])` | `Talk<Vec<Missed>>` |
 | `events(&self, &Request<Vec<u8>>, &Call)` | `Pushed` |
 
 `Why` is `Copy`:
@@ -348,6 +359,7 @@ Everything is `Clone`, `Debug` and comparable by `==` unless said. Nothing shows
 | `Often` | too much at once, or today | wait, then send the same request of the same `Talk` |
 | `Many` | more people than `most` | ask whether that can be |
 | `Wrong` | something else | read `Said` |
+| `Unsure`, `Untried` | only in what `give_up` gives: they may have the message; it was never sent to them | |
 
 `Unknown` is no answer that can be read, or an office in trouble: send the same request of the same `Talk` again.
 
@@ -364,7 +376,7 @@ Everything is `Clone`, `Debug` and comparable by `==` unless said. Nothing shows
 
 ## Limits
 
-The offices have limits of their own that change; `Often` tells. A `Talk` holds the message and the file in memory while it goes on, `company` everybody read so far. All takes time in proportion to its input. Limit the size of what is pushed to you before you read it; 1 MB is plenty. Nothing is worth keeping but the token.
+The offices have limits of their own that change; `Often` tells. A `Talk` holds the message and the file in memory while it goes on, `company` everybody read so far. All takes time in proportion to its input: here, without the network, 50,000 people in 1,000 departments took 0.4 s and 67 MB, a card to 10,000 people 0.06 s and 6 MB (one core of an Intel i5-12450H). Limit the size of what is pushed to you before you read it; 1 MB is plenty. Nothing is worth keeping but the token.
 
 ## Made with
 

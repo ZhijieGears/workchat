@@ -10,13 +10,15 @@ use serde_json::{Value, json};
 use crate::error::Error;
 use crate::kinds::{
     Back, Call, Card, Colour, Company, Contact, Content, Department, Event, How, Login, Message,
-    Office, Person, Place, Pushed, Said, Seen, Sent, Standing, Talk, Token, Turn, What, Why,
+    Missed, Office, Person, Place, Pushed, Reading, Said, Seen, Sent, Standing, Talk, Token, Turn,
+    What, Why,
 };
 use crate::wire::{
     Book, Fault, Heard, Post, ask, came_back, check, check_call, check_card, check_code,
-    check_login, check_token, decrypt, each, flag, form, from_64, hash, header, is_id, is_token,
-    json as read_json, list, millis, more, once, outside, phone, post, post_file, post_form, put,
-    reply, request, same, short, some, text, texts, token, unfill, whole,
+    check_login, check_token, contact, decrypt, each, endless, flag, form, from_64, hash, header,
+    is_id, is_token, json as read_json, list, millis, more, once, outside, page as read_page,
+    phone, post, post_file, post_form, put, reply, request, same, short, some, text, texts, token,
+    unfill, whole,
 };
 
 const HOST: &str = "https://open.feishu.cn/open-apis";
@@ -210,15 +212,18 @@ impl Feishu {
                 let person = whom("sender/sender_id");
                 let content = text(event, "message/content");
                 let content: Value = serde_json::from_str(&content).unwrap_or_default();
-                let text = if text(event, "message/message_type") == "text" {
-                    text(&content, "text")
-                } else {
-                    String::new()
+                let kind = text(event, "message/message_type");
+                let words = match kind.as_str() {
+                    "text" => text(&content, "text"),
+                    "post" => post_words(&content),
+                    _ => String::new(),
                 };
                 (
                     What::Wrote {
                         person: person.clone(),
-                        text,
+                        text: words,
+                        kind,
+                        group: text(event, "message/chat_type") == "group",
                     },
                     person,
                 )
@@ -306,7 +311,7 @@ fn draw(card: &Card) -> Value {
     if let Some(state) = &card.state {
         let tag = json!({
             "tag": "text_tag",
-            "text": plain(&state.text),
+            "text": plain(&short(&state.text, 64)),
             "color": colour(state.colour),
         });
         put(&mut header, "text_tag_list", vec![tag]);
@@ -351,7 +356,7 @@ fn file_there(answer: &Response<Vec<u8>>) -> Heard<String> {
     some(&judge(answer)?, "data/file_key").ok_or_else(Fault::unclear)
 }
 
-fn sent(answer: &Response<Vec<u8>>, _: &[String]) -> Heard<(String, Vec<(String, Why)>)> {
+fn sent(answer: &Response<Vec<u8>>, _: &[String]) -> Heard<(String, Vec<Missed>)> {
     let value = judge(answer)?;
     let id = some(&value, "data/message_id").ok_or_else(Fault::unclear)?;
     Ok((id, Vec::new()))
@@ -499,23 +504,31 @@ impl Office for Feishu {
         let mut book = Book::new(most);
         let mut all: VecDeque<String> = VecDeque::from([ROOT.to_owned()]);
         let mut now: Option<String> = None;
+        let mut asked = String::new();
         Ok(Talk::new(first, move |answer| {
             let mut next = || -> Heard<Turn<Company>> {
-                let value = judge(answer)?;
-                let items = list(&value, "data/items");
-                let page = some(&value, "data/page_token")
-                    .filter(|_| flag(&value, "data/has_more"))
-                    // A page without anybody on it leads nowhere.
-                    .filter(|_| !items.is_empty());
+                let value = match judge(answer) {
+                    // Closed since the list was made: nobody is in it any more.
+                    Err(fault)
+                        if fault.is(Why::NotFound) && now.as_ref().is_some_and(|d| d != ROOT) =>
+                    {
+                        json!({ "data": { "has_more": false } })
+                    }
+                    other => other?,
+                };
+                let before = book.count();
+                let page = read_page(&value, "data", ["items", "page_token"], &asked)?;
                 if let Some(id) = &now {
-                    for one in items {
+                    for one in page.items {
                         book.person(us.person(one))?;
                     }
-                    if let Some(page) = page {
-                        return Ok(more(people(id, &page)));
+                    if let Some(next) = page.next {
+                        book.turned(before)?;
+                        asked = next;
+                        return Ok(more(people(id, &asked)));
                     }
                 } else {
-                    for one in items {
+                    for one in page.items {
                         if flag(one, "status/is_deleted") {
                             continue;
                         }
@@ -530,11 +543,14 @@ impl Office for Feishu {
                             all.push_back(id);
                         }
                     }
-                    if let Some(page) = page {
-                        return Ok(more(departments(&page)));
+                    if let Some(next) = page.next {
+                        book.turned(before)?;
+                        asked = next;
+                        return Ok(more(departments(&asked)));
                     }
                 }
                 now = all.pop_front();
+                asked.clear();
                 Ok(match &now {
                     Some(id) => more(people(id, "")),
                     None => Turn::Done(book.close()),
@@ -575,15 +591,8 @@ impl Office for Feishu {
     fn find(&self, token: &str, by: &Contact) -> Result<Talk<Option<String>>, Error> {
         check_token(token)?;
         let body = match by {
-            Contact::Phone(phone) => {
-                let bare = phone.strip_prefix("+86").unwrap_or(phone);
-                if !(5..=32).contains(&bare.len()) {
-                    return Err(Error::BadField("phone"));
-                }
-                json!({ "mobiles": [bare] })
-            }
-            Contact::Email(email) if email.contains('@') => json!({ "emails": [email] }),
-            Contact::Email(_) => return Err(Error::BadField("email")),
+            Contact::Phone(_) => json!({ "mobiles": [contact(by)?] }),
+            Contact::Email(_) => json!({ "emails": [contact(by)?] }),
         };
         let address = self.at("contact/v3/users/batch_get_id", &[]);
         let request = ask_json(Method::POST, &address, token, &body)?;
@@ -630,9 +639,17 @@ impl Office for Feishu {
                 ("file", json!({}))
             }
         };
+        // Files are known by what is in them: they get another name each time they are uploaded.
+        let what = match &message.what {
+            Content::Picture(file) | Content::File(file) => {
+                format!("{} {}", file.name, hash(&file.bytes))
+            }
+            _ => content.to_string(),
+        };
+        let mark = hash(format!("{} {kind} {what}", message.number).as_bytes());
         let kind_of_id = self.keys.ids.name();
         let address = format!("{HOST}/im/v1/messages?receive_id_type={kind_of_id}");
-        let (token, number) = (token.to_owned(), message.number.clone());
+        let token = token.to_owned();
         let make = move |file: &str, to: &[String]| {
             let whom = to.first().map_or("", String::as_str);
             let content = match kind {
@@ -641,7 +658,7 @@ impl Office for Feishu {
                 _ => content.clone(),
             };
             // The same message to the same person is sent once within an hour.
-            let once = hash(format!("{number} {whom}").as_bytes());
+            let once = hash(format!("{mark} {whom}").as_bytes());
             let body = json!({
                 "receive_id": whom,
                 "msg_type": kind,
@@ -662,7 +679,7 @@ impl Office for Feishu {
         )
     }
 
-    fn change(&self, token: &str, ids: &[String], card: &Card) -> Result<Talk<()>, Error> {
+    fn change(&self, token: &str, ids: &[String], card: &Card) -> Result<Talk<Vec<Missed>>, Error> {
         check_token(token)?;
         check_card(card)?;
         check_ids(ids)?;
@@ -675,10 +692,10 @@ impl Office for Feishu {
             let address = format!("{HOST}/im/v1/messages/{id}");
             ask_json(Method::PATCH, &address, &token, &body)
         };
-        each(ids, make, |(), _, answer| judge(answer).map(|_| None))
+        each(ids, make, |_, _, answer| judge(answer).map(|_| None))
     }
 
-    fn seen(&self, token: &str, ids: &[String]) -> Result<Talk<Vec<Seen>>, Error> {
+    fn seen(&self, token: &str, ids: &[String]) -> Result<Talk<Reading>, Error> {
         check_token(token)?;
         check_ids(ids)?;
         let (us, token) = (self.clone(), token.to_owned());
@@ -691,25 +708,33 @@ impl Office for Feishu {
             ask_with(Method::GET, &address, &token)
         };
         let next = page.clone();
+        let (mut asked, mut pages) = (String::new(), 0);
         each(
             ids,
             move |id| page(id, ""),
-            move |out: &mut Vec<Seen>, id, answer| {
+            move |out: &mut Reading, id, answer| {
                 let value = judge(answer)?;
-                let items = list(&value, "data/items");
-                out.extend(items.iter().map(|one| Seen {
+                let page = read_page(&value, "data", ["items", "page_token"], &asked)?;
+                out.people.extend(page.items.iter().map(|one| Seen {
                     person: text(one, "user_id"),
                     how: How::Read,
                 }));
-                let more = some(&value, "data/page_token")
-                    .filter(|_| flag(&value, "data/has_more") && !items.is_empty());
-                more.map(|page| next(id, &page).map_err(|_| Fault::unclear()))
-                    .transpose()
+                asked = page.next.unwrap_or_default();
+                if asked.is_empty() {
+                    pages = 0;
+                    return Ok(None);
+                }
+                // A message has one reader, or as many as a group has people.
+                pages += 1;
+                if pages > 1000 {
+                    return Err(endless());
+                }
+                next(id, &asked).map(Some).map_err(|_| Fault::unclear())
             },
         )
     }
 
-    fn take_back(&self, token: &str, ids: &[String]) -> Result<Talk<()>, Error> {
+    fn take_back(&self, token: &str, ids: &[String]) -> Result<Talk<Vec<Missed>>, Error> {
         check_token(token)?;
         check_ids(ids)?;
         let token = token.to_owned();
@@ -717,7 +742,7 @@ impl Office for Feishu {
             let address = format!("{HOST}/im/v1/messages/{id}");
             ask_with(Method::DELETE, &address, &token)
         };
-        each(ids, make, |(), _, answer| match judge(answer) {
+        each(ids, make, |_, _, answer| match judge(answer) {
             // It is gone already.
             Err(Fault { said, .. }) if said.code == "230011" || said.code == "230110" => Ok(None),
             other => other.map(|_| None),
@@ -768,7 +793,30 @@ impl Office for Feishu {
 
 /// Words as they are: `<at ...>` would call somebody.
 fn literal(text: &str) -> String {
-    text.replace("<at", "<\u{200b}at")
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('<') {
+        out.push_str(before);
+        out.push('<');
+        let word = after.trim_start().get(..2);
+        if word.is_some_and(|w| w.eq_ignore_ascii_case("at")) {
+            out.push('\u{200b}');
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The words of a text with pictures and links in it, line by line.
+fn post_words(content: &Value) -> String {
+    let mut lines: Vec<String> = some(content, "title").into_iter().collect();
+    lines.extend(list(content, "content").iter().map(|line| {
+        let parts = line.as_array().map_or(&[][..], Vec::as_slice).iter();
+        let words = parts.map(|part| some(part, "text").or_else(|| some(part, "user_name")));
+        words.flatten().collect()
+    }));
+    lines.join("\n")
 }
 
 #[cfg(test)]
