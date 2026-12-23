@@ -17,8 +17,8 @@ use crate::wire::{
     Book, Fault, Heard, Post, ask, came_back, check, check_call, check_card, check_code,
     check_login, check_token, contact, decrypt, each, endless, flag, form, from_64, hash, header,
     is_id, is_token, json as read_json, list, millis, more, once, outside, page as read_page,
-    phone, post, post_file, post_form, put, reply, request, same, short, some, text, texts, token,
-    unfill, whole,
+    phone, post, post_file, post_form, put, reply, request, same, short, some, sorted, text, texts,
+    token, unfill, whole,
 };
 
 const HOST: &str = "https://open.feishu.cn/open-apis";
@@ -644,7 +644,7 @@ impl Office for Feishu {
             Content::Picture(file) | Content::File(file) => {
                 format!("{} {}", file.name, hash(&file.bytes))
             }
-            _ => content.to_string(),
+            _ => sorted(content.clone()),
         };
         let mark = hash(format!("{} {kind} {what}", message.number).as_bytes());
         let kind_of_id = self.keys.ids.name();

@@ -407,6 +407,12 @@ fn another_text_is_another_message() {
     let one = mark("O-17", Content::File(file("a.pdf")));
     assert_eq!(one, mark("O-17", Content::File(file("a.pdf"))));
     assert_ne!(one, mark("O-17", Content::File(file("b.pdf"))));
+    // Another version of this library, or `preserve_order` of `serde_json` turned on, makes no other message of it.
+    assert_eq!(
+        mark("O-17", Content::Card(card())),
+        "fec36fa4aa26d48ad0898e7bda6837c5"
+    );
+    assert_eq!(first, "712a8e86f7ea1d8228f8a40683d3d8d3");
 }
 
 /// Something else each time.

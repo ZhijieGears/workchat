@@ -846,6 +846,13 @@ pub(crate) fn millis(text: &str) -> Option<Timestamp> {
     Timestamp::from_millisecond(text.parse().ok()?).ok()
 }
 
+/// As JSON with its fields by name, always the same: a program that turns on `preserve_order` of `serde_json` has them in any order.
+#[cfg(feature = "feishu")]
+pub(crate) fn sorted(mut value: Value) -> String {
+    value.sort_all_objects();
+    value.to_string()
+}
+
 pub(crate) fn hash(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
 }

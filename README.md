@@ -30,7 +30,7 @@ It does not: write to groups, departments or everybody at once, decide things by
 
 ```toml
 [dependencies]
-workchat = { git = "https://github.com/ZhijieGears/workchat", tag = "v0.1.0", features = ["feishu"] }
+workchat = { git = "https://github.com/ZhijieGears/workchat", tag = "v0.1.1", features = ["feishu"] }
 http = "1.6"
 jiff = "1.1"
 ```

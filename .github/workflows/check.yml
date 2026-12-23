@@ -11,3 +11,12 @@ permissions:
 jobs:
   check:
     uses: ZhijieGears/.github/.github/workflows/rust-gear.yml@main
+
+  # A program that uses this library may turn on `preserve_order` of serde_json, and Cargo then turns it on here, too: the tests hold both ways.
+  any-order:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo test --all-features --features serde_json/preserve_order
